@@ -1,0 +1,79 @@
+# WobbleGlove
+
+WobbleGlove turns an **Arduino Nano 33 BLE Rev2** into a wireless motion controller that streams its tilt as **BLE-MIDI CC messages**. The onboard IMU's accelerometer readings are smoothed, bias-calibrated, and mapped to MIDI CCs 71 / 74 / 76 (X / Y / Z), so any BLE-MIDI-aware DAW or synth can use glove motion to modulate parameters.
+
+## Hardware
+
+- Arduino Nano 33 BLE Rev2 (uses the BMI270 + BMM150 IMU)
+- USB cable for flashing
+
+## Setup
+
+### 1. Install the Arduino IDE
+
+Download and install the Arduino IDE 2.x from [arduino.cc/en/software](https://www.arduino.cc/en/software).
+
+### 2. Install the board package
+
+1. Open the IDE → **Tools → Board → Boards Manager...**
+2. Search for **"Mbed OS Nano"**
+3. Install **Arduino Mbed OS Nano Boards** (by Arduino)
+4. Select **Tools → Board → Arduino Mbed OS Nano Boards → Arduino Nano 33 BLE**
+5. Plug in the board and pick its port under **Tools → Port**
+
+### 3. Install the libraries
+
+Open **Sketch → Include Library → Manage Libraries...** and install:
+
+- **Arduino_BMI270_BMM150** (by Arduino) — onboard IMU driver
+- **BLE-MIDI** (by lathoub) — BLE-MIDI transport
+  - When prompted, accept its dependencies (this pulls in **MIDI Library** by Forty Seven Effects and **ArduinoBLE**)
+
+### 4. Patch the BLE-MIDI library
+
+The BLE-MIDI library ships with a small bug in its ArduinoBLE backend that prevents the sketch from compiling. You'll see this error:
+
+```
+error: 'SERVICE_UUID' was not declared in this scope
+   suggested alternative: 'bleMidi::SERVICE_UUID'
+error: 'CHARACTERISTIC_UUID' was not declared in this scope
+   suggested alternative: 'bleMidi::CHARACTERISTIC_UUID'
+```
+
+Open this file in any text editor:
+
+```
+~/Documents/Arduino/libraries/BLE-MIDI/src/hardware/BLEMIDI_ArduinoBLE.h
+```
+
+Near the top, change:
+
+```cpp
+BLEService midiService(SERVICE_UUID);
+BLEStringCharacteristic midiChar(CHARACTERISTIC_UUID,
+```
+
+to:
+
+```cpp
+BLEService midiService(bleMidi::SERVICE_UUID);
+BLEStringCharacteristic midiChar(bleMidi::CHARACTERISTIC_UUID,
+```
+
+Save the file and re-compile.
+
+> **Note:** If you ever update or reinstall the BLE-MIDI library through the Library Manager, this patch will be overwritten and you'll need to reapply it.
+
+### 5. Upload
+
+Open `main/main.ino` and click **Upload**. If the upload hangs, double-tap the board's reset button to force bootloader mode and try again.
+
+## Usage
+
+Once flashed, the board advertises over BLE as **"WobbleGlove"**. Pair it with any BLE-MIDI receiver (e.g. macOS Audio MIDI Setup → MIDI Studio → Bluetooth, or a DAW with native BLE-MIDI support) and tilting the glove will emit MIDI CC values on channel 1:
+
+| Axis | CC | Motion |
+| ---- | -- | ------ |
+| X    | 71 | side-to-side |
+| Y    | 74 | forward / back |
+| Z    | 76 | twist / rotation |
