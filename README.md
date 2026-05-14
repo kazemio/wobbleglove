@@ -97,8 +97,10 @@ Requires `clang++` (or set `CXX=g++`) and C++17.
 
 Once flashed, the board advertises over BLE as **"WobbleGlove"**. Pair it with any BLE-MIDI receiver (e.g. macOS Audio MIDI Setup → MIDI Studio → Bluetooth, or a DAW with native BLE-MIDI support) and tilting the glove will emit MIDI CC values on channel 1:
 
-| Axis | CC | Motion |
-| ---- | -- | ------ |
-| X    | 71 | side-to-side |
-| Y    | 74 | forward / back |
-| Z    | 76 | twist / rotation |
+| Axis | CC | Motion | MPE role |
+| ---- | -- | ------ | -------- |
+| X    | 71 | side-to-side | Pitch Bend |
+| Y    | 74 | forward / back | Timbre |
+| Z    | 76 | twist / rotation | Aftertouch / Channel Pressure |
+
+CCs 71 / 74 / 76 are the standard MPE-style "three dimensions of expression" — most synths and DAWs already map them to those roles by default.
