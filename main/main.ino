@@ -1,161 +1,179 @@
 #include <Arduino_BMI270_BMM150.h>
 #include <BLEMIDI_Transport.h>
 #include <hardware/BLEMIDI_ArduinoBLE.h>
+#include "IMUProcessor.h"
 
+// Defines the global `MIDI` and `BLEMIDI` instances. The board advertises
+// over BLE under the name "WobbleGlove".
 BLEMIDI_CREATE_INSTANCE("WobbleGlove", MIDI)
 
-bool isConnected = false;
+IMUProcessor imuProcessor;
 
-// ---------------- IMU config ----------------
-float alpha = 0.9;
-const float deadZone = 0.05;
-const float maxTilt = 0.707;
-const int calibrationSamples = 200;
+// Written from BLE callbacks (which may run on a separate context on mbed)
+// and read from loop(), so it must be marked volatile.
+volatile bool isMidiConnected = false;
 
-// ---------------- IMU smoothing & bias ----------------
-float axFiltered = 0, ayFiltered = 0, azFiltered = 0;
-float axBias = 0, ayBias = 0, azBias = 0;
+constexpr unsigned long SERIAL_BAUD = 115200;
 
-// ---------------- MIDI CC ----------------
-const uint8_t ccX = 71;  // side-to-side
-const uint8_t ccY = 74;  // forward/back
-const uint8_t ccZ = 76;  // twist/rotation
-int lastCCX = -1;
-int lastCCY = -1;
-int lastCCZ = -1;
+// Channel 1 with CCs that map cleanly onto common synth/DAW parameters.
+constexpr uint8_t MIDI_CHANNEL = 1;
+constexpr uint8_t CC_X = 71;  // side-to-side
+constexpr uint8_t CC_Y = 74;  // forward/back
+constexpr uint8_t CC_Z = 76;  // twist/rotation
 
-// ---------------- Curve config ----------------
-enum CurveType { LINEAR, EXPONENTIAL };
-CurveType curve = EXPONENTIAL; // toggle between LINEAR or EXPONENTIAL
+constexpr int CALIBRATION_SAMPLES = 200;
+constexpr unsigned long IMU_INTERVAL_MS = 20;        // 50 Hz
+constexpr unsigned long ERROR_BLINK_MS = 100;
+constexpr unsigned long CALIBRATION_TICK_MS = 5;
 
-// ---------------- Timing ----------------
+// State for the millis()-based loop pacing. `haveFirstSample` lets the
+// first real dt come from the elapsed window rather than the nominal 20ms.
 unsigned long lastIMURead = 0;
-const unsigned long imuInterval = 20; // 50 Hz
+bool haveFirstSample = false;
 
-unsigned long ledOffTime = 0;
-const unsigned long ledFlashDuration = 25;
+// Drives the built-in LED on.
+void setLEDOn() { digitalWrite(LED_BUILTIN, HIGH); }
 
-void setup() {
-  Serial.begin(115200);
+// Drives the built-in LED off.
+void setLEDOff() { digitalWrite(LED_BUILTIN, LOW); }
 
+// Starts the USB serial console at SERIAL_BAUD for debug prints.
+void setupSerial() {
+  Serial.begin(SERIAL_BAUD);
+}
+
+// Configures the LED pin for output and ensures it starts off.
+void setupLED() {
+  pinMode(LED_BUILTIN, OUTPUT);
+  setLEDOff();
+}
+
+// Reads one fresh accelerometer+gyroscope sample into `s`. Returns false
+// if either sensor doesn't have new data yet so the caller can skip the
+// frame instead of acting on stale or partial data.
+bool readSample(IMUProcessor::IMUSample& s) {
+  if (!IMU.accelerationAvailable() || !IMU.gyroscopeAvailable()) {
+    return false;
+  }
+  IMU.readAcceleration(s.ax, s.ay, s.az);
+  IMU.readGyroscope(s.gx, s.gy, s.gz);
+  return true;
+}
+
+// Pumps the BLE-MIDI stack. Even though we're mostly emitting CCs, the
+// library needs frequent polling to service the BLE radio and fire the
+// connect/disconnect callbacks that drive isMidiConnected — without it
+// the connection stalls and we'd never notice a host going away.
+void pumpBLEMIDI() {
+  MIDI.read();
+}
+
+// Collects CALIBRATION_SAMPLES samples with the glove (presumably) at
+// rest and hands them to the imuProcessor to compute the at-rest bias.
+// Blocks for ~1 second; nothing else needs to run yet, but we still pump
+// MIDI inside the loop so an in-flight pairing attempt isn't dropped.
+void calibrateIMU() {
+  Serial.println("Calibrating IMU...");
+  for (int i = 0; i < CALIBRATION_SAMPLES; i++) {
+    pumpBLEMIDI();
+    delay(CALIBRATION_TICK_MS);
+    IMUProcessor::IMUSample s;
+    if (readSample(s)) {
+      imuProcessor.addCalibrationSample(s);
+    }
+  }
+  imuProcessor.finalizeCalibration();
+  Serial.println("IMU calibrated");
+}
+
+// Brings the onboard BMI270/BMM150 IMU up and runs the at-rest
+// calibration. If initialization fails we can't recover, so we lock the
+// board into a fast blink loop as a visible fault signal.
+void setupIMU() {
   if (!IMU.begin()) {
     Serial.println("IMU init failed!");
-    while (1);
+    while (1) {
+      setLEDOn();
+      delay(ERROR_BLINK_MS);
+      setLEDOff();
+      delay(ERROR_BLINK_MS);
+    }
   }
+  calibrateIMU();
+}
 
-  Serial.println("Calibrating IMU...");
-  calibrateIMU(calibrationSamples);
-  Serial.println("IMU calibrated");
-
-  pinMode(LED_BUILTIN, OUTPUT);
-  digitalWrite(LED_BUILTIN, LOW);
-
+// Wires up the BLE-MIDI connect/disconnect callbacks and starts MIDI. The
+// callbacks only flip `isMidiConnected`; the actual send gating happens
+// in pollIMUAndEmitMIDI() before each CC message.
+void setupMIDI() {
   BLEMIDI.setHandleConnected([]() {
-    isConnected = true;
+    isMidiConnected = true;
     Serial.println("BLE MIDI connected");
   });
 
   BLEMIDI.setHandleDisconnected([]() {
-    isConnected = false;
+    isMidiConnected = false;
     Serial.println("BLE MIDI disconnected");
   });
 
   MIDI.begin();
 }
 
-// ---------------- Mapping function ----------------
-int mapTiltToCC(float tilt) {
-  tilt = constrain(tilt, -1.0, 1.0);
-
-  if (abs(tilt) < deadZone) tilt = 0;
-
-  if (curve == LINEAR) {
-    return constrain(map(tilt * 100, -100, 100, 0, 127), 0, 127);
-  } else if (curve == EXPONENTIAL) {
-    float t = tilt >= 0 ? pow(tilt, 1.5) : -pow(-tilt, 1.5);
-    return constrain(map(t * 100, -100, 100, 0, 127), 0, 127);
-  }
-
-  return 0;
-}
-
-void loop() {
-  // 🔥 service BLE MIDI stack
-  MIDI.read();
-
+// Throttled IMU → MIDI pipeline. Returns immediately if the next sample
+// isn't due yet; otherwise reads one sample, converts it to CC values,
+// and emits when those values have changed since the previous frame.
+void pollIMUAndEmitMIDI() {
   unsigned long now = millis();
 
-  // ---- IMU update (non-blocking) ----
-  if (now - lastIMURead >= imuInterval) {
-    lastIMURead = now;
-
-    float ax, ay, az, gx, gy, gz;
-
-    if (IMU.accelerationAvailable() && IMU.gyroscopeAvailable()) {
-      IMU.readAcceleration(ax, ay, az);
-      IMU.readGyroscope(gx, gy, gz);
-
-      // smoothing
-      axFiltered = alpha * ax + (1 - alpha) * axFiltered;
-      ayFiltered = alpha * ay + (1 - alpha) * ayFiltered;
-      azFiltered = alpha * az + (1 - alpha) * azFiltered;
-
-      float axCorr = axFiltered - axBias;
-      float ayCorr = ayFiltered - ayBias;
-      float gzCorr = gz; // we can skip bias for now; optional
-
-      // tilt normalized
-      float tiltX = constrain(axCorr / maxTilt, -1.0, 1.0);
-      float tiltY = constrain(ayCorr / maxTilt, -1.0, 1.0);
-      float tiltZ = constrain(gzCorr / 180.0, -1.0, 1.0); // gz in deg/sec, normalize roughly
-
-      // map to MIDI
-      int ccValX = mapTiltToCC(tiltX);
-      int ccValY = mapTiltToCC(tiltY);
-      int ccValZ = mapTiltToCC(tiltZ);
-
-      if (ccValX != lastCCX || ccValY != lastCCY || ccValZ != lastCCZ) {
-        lastCCX = ccValX;
-        lastCCY = ccValY;
-        lastCCZ = ccValZ;
-
-        if (isConnected) {
-          MIDI.sendControlChange(ccX, ccValX, 1);
-          MIDI.sendControlChange(ccY, ccValY, 1);
-          MIDI.sendControlChange(ccZ, ccValZ, 1);
-
-          digitalWrite(LED_BUILTIN, HIGH);
-          ledOffTime = now + ledFlashDuration;
-        }
-      }
-    }
+  // Throttle to the configured IMU interval. Unsigned subtraction is
+  // rollover-safe across the ~50-day millis() wraparound. We deliberately
+  // don't touch the LED on this return — it's "not yet time to evaluate,"
+  // not "no data to send," and would thrash digitalWrite at loop speed.
+  if (now - lastIMURead < IMU_INTERVAL_MS) {
+    return;
   }
 
-  // ---- Non-blocking LED off ----
-  if (digitalRead(LED_BUILTIN) == HIGH && now >= ledOffTime) {
-    digitalWrite(LED_BUILTIN, LOW);
+  // Use actual elapsed time for dt; on the very first frame there's no
+  // previous timestamp to subtract from, so fall back to the nominal.
+  float dt = haveFirstSample ? (now - lastIMURead) / 1000.0f
+                             : IMU_INTERVAL_MS / 1000.0f;
+  lastIMURead = now;
+  haveFirstSample = true;
+
+  IMUProcessor::IMUSample s;
+  if (!readSample(s)) {
+    setLEDOff();
+    return;
   }
+
+  IMUProcessor::MIDIOutput out = imuProcessor.convertIMUSampleToMIDIOutput(s, dt);
+
+  // Only emit when something actually changed and there's a host listening;
+  // otherwise we'd flood the connection with duplicate CCs.
+  if (!out.changed || !isMidiConnected) {
+    setLEDOff();
+    return;
+  }
+
+  MIDI.sendControlChange(CC_X, out.ccX, MIDI_CHANNEL);
+  MIDI.sendControlChange(CC_Y, out.ccY, MIDI_CHANNEL);
+  MIDI.sendControlChange(CC_Z, out.ccZ, MIDI_CHANNEL);
+  setLEDOn();
 }
 
-// ---------------- IMU calibration ----------------
-void calibrateIMU(int samples) {
-  float sumAx = 0, sumAy = 0, sumAz = 0;
+// One-shot board bring-up. Order matters: setupMIDI must run before
+// setupIMU because calibration (inside setupIMU) pumps the BLE stack.
+void setup() {
+  setupSerial();
+  setupLED();
+  setupMIDI();
+  setupIMU();
+}
 
-  for (int i = 0; i < samples; i++) {
-    MIDI.read();  // keep BLE alive
-
-    float ax, ay, az;
-    if (IMU.accelerationAvailable()) {
-      IMU.readAcceleration(ax, ay, az);
-      sumAx += ax;
-      sumAy += ay;
-      sumAz += az;
-    }
-
-    delay(5); // only during startup
-  }
-
-  axBias = sumAx / samples;
-  ayBias = sumAy / samples;
-  azBias = sumAz / samples;
+// Main 50Hz pacing loop: pumps BLE-MIDI and runs one IMU → MIDI tick
+// per window. The onboard LED stays on while CCs are being emitted and
+// turns off as soon as a frame gates out of the send path.
+void loop() {
+  pumpBLEMIDI();
+  pollIMUAndEmitMIDI();
 }

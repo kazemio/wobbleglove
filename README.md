@@ -68,6 +68,31 @@ Save the file and re-compile.
 
 Open `main/main.ino` and click **Upload**. If the upload hangs, double-tap the board's reset button to force bootloader mode and try again.
 
+## Project layout
+
+```
+main/
+  main.ino              Arduino entrypoint: hardware setup + 50Hz loop, MIDI mapping
+  IMUProcessor.h/.cpp   Pure signal processing (smoothing, bias, yaw integration, tilt → CC mapping)
+test/
+  doctest.h             Single-header test framework
+  IMUProcessor_test.cpp Unit tests for the pure logic
+  Makefile              `make test` builds & runs on host
+```
+
+The `main/*.cpp` and `main/*.h` files compile both as part of the Arduino sketch (the IDE picks up siblings automatically) and as plain C++ on a host machine — they avoid Arduino headers and use `<cmath>` / `<algorithm>`.
+
+## Tests
+
+The pure signal-processing logic can be tested on your laptop with no Arduino dependency:
+
+```sh
+cd test
+make test
+```
+
+Requires `clang++` (or set `CXX=g++`) and C++17.
+
 ## Usage
 
 Once flashed, the board advertises over BLE as **"WobbleGlove"**. Pair it with any BLE-MIDI receiver (e.g. macOS Audio MIDI Setup → MIDI Studio → Bluetooth, or a DAW with native BLE-MIDI support) and tilting the glove will emit MIDI CC values on channel 1:

@@ -24,5 +24,8 @@ yarn-error.log*
 # output
 output/
 
+# C++ host-test build artifacts
+test/test_runner
+
 # PyCache
 __pycache__
