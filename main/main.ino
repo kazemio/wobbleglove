@@ -21,6 +21,12 @@ constexpr uint8_t CC_X = 71;  // side-to-side
 constexpr uint8_t CC_Y = 74;  // forward/back
 constexpr uint8_t CC_Z = 76;  // twist/rotation
 
+// Fixed pitch and velocity for the flick-triggered note. Only one note is
+// ever active at a time (gated by IMUProcessor's IDLE/NOTE_ON state), so a
+// single note number is sufficient.
+constexpr uint8_t FLICK_NOTE = 60;        // middle C
+constexpr uint8_t FLICK_VELOCITY = 100;
+
 constexpr int CALIBRATION_SAMPLES = 200;
 constexpr unsigned long IMU_INTERVAL_MS = 20;        // 50 Hz
 constexpr unsigned long ERROR_BLINK_MS = 100;
@@ -30,6 +36,11 @@ constexpr unsigned long CALIBRATION_TICK_MS = 5;
 // first real dt come from the elapsed window rather than the nominal 20ms.
 unsigned long lastIMURead = 0;
 bool haveFirstSample = false;
+
+// Toggle state for the flick-driven note. Each detected forward flick
+// flips this and sends the matching MIDI message. Lives in main.ino so
+// IMUProcessor stays free of MIDI semantics.
+bool flickNoteOn = false;
 
 // Drives the built-in LED on.
 void setLEDOn() { digitalWrite(LED_BUILTIN, HIGH); }
@@ -51,12 +62,44 @@ void setupLED() {
 // Reads one fresh accelerometer+gyroscope sample into `s`. Returns false
 // if either sensor doesn't have new data yet so the caller can skip the
 // frame instead of acting on stale or partial data.
+//
+// The BMI270 reports raw axes in its own body frame; how those map to a
+// glove-on-hand "logical frame" depends entirely on how the board is
+// mounted. For this glove the gravity check (palm-down, fingers-forward
+// at rest → az ≈ -1g; fingers-down → ax = +1g; pinky-down → ay = -1g)
+// reveals the raw frame:
+//   raw +ax = wrist-ward (proximal)
+//   raw +ay = pinky-ward
+//   raw +az = palm-out (out of palm, down through floor at rest)
+//   raw +gz = clockwise-from-above yaw
+//
+// The rest of the firmware expects a logical frame matching the README
+// labels:
+//   s.ax > 0  when tilted right (thumb-down)       → drives CC_X (pitch bend)
+//   s.ay > 0  when tilted forward (fingers-down)   → drives CC_Y (timbre)
+//   s.az      passes through; reads ~-1g at rest;  flick detection watches
+//                                                  this axis for a downward
+//                                                  smack impulse (palm-out)
+//   s.gz > 0  yawing clockwise from above          → drives CC_Z (pressure)
+//
+// Thumb-down makes raw ay = +1g and fingers-down makes raw ax = +1g, so
+// the raw→logical conversion is just an ax↔ay swap with no sign flips.
+// gz passes through. See axes.svg at the repo root for the diagram.
 bool readSample(IMUProcessor::IMUSample& s) {
   if (!IMU.accelerationAvailable() || !IMU.gyroscopeAvailable()) {
     return false;
   }
-  IMU.readAcceleration(s.ax, s.ay, s.az);
-  IMU.readGyroscope(s.gx, s.gy, s.gz);
+  float rawAx, rawAy, rawAz;
+  float rawGx, rawGy, rawGz;
+  IMU.readAcceleration(rawAx, rawAy, rawAz);
+  IMU.readGyroscope(rawGx, rawGy, rawGz);
+
+  s.ax = rawAy;
+  s.ay = rawAx;
+  s.az = rawAz;
+  s.gx = rawGx;
+  s.gy = rawGy;
+  s.gz = rawGz;
   return true;
 }
 
@@ -108,6 +151,12 @@ void setupIMU() {
 void setupMIDI() {
   BLEMIDI.setHandleConnected([]() {
     isMidiConnected = true;
+    // Single-byte MIDI no-op right after subscription, before any IMU
+    // tick can run. Some BLE-MIDI hosts (notably CoreBluetooth on macOS)
+    // drop the link if no notification arrives on the MIDI characteristic
+    // shortly after subscribing — one outbound byte confirms the channel
+    // is live and lets the loop's normal CC traffic take over.
+    MIDI.sendActiveSensing();
     Serial.println("BLE MIDI connected");
   });
 
@@ -117,6 +166,36 @@ void setupMIDI() {
   });
 
   MIDI.begin();
+}
+
+// Serial debug: one line per CC frame, showing the raw accel + gyro
+// values that drove the conversion alongside the emitted CC triple. F()
+// keeps the format strings in flash, not SRAM.
+void logCCFrame(const IMUProcessor::IMUSample& s, const IMUProcessor::MIDIOutput& out) {
+  Serial.print(F("CC  ax="));   Serial.print(s.ax, 3);
+  Serial.print(F(" ay="));      Serial.print(s.ay, 3);
+  Serial.print(F(" az="));      Serial.print(s.az, 3);
+  Serial.print(F(" gz="));      Serial.print(s.gz, 2);
+  Serial.print(F("  ->  X="));  Serial.print(out.ccX);
+  Serial.print(F(" Y="));       Serial.print(out.ccY);
+  Serial.print(F(" Z="));       Serial.println(out.ccZ);
+}
+
+// Serial debug: one line per discrete flick event, showing which way the
+// toggle just flipped and the az reading at the moment of firing.
+void logGesture(const IMUProcessor::IMUSample& s, bool nowOn) {
+  if (nowOn) {
+    Serial.print(F("NOTE ON  "));
+    Serial.print(FLICK_NOTE);
+    Serial.print(F(" vel="));
+    Serial.print(FLICK_VELOCITY);
+  } else {
+    Serial.print(F("NOTE OFF "));
+    Serial.print(FLICK_NOTE);
+  }
+  Serial.print(F("  (az="));
+  Serial.print(s.az, 3);
+  Serial.println(F(")"));
 }
 
 // Throttled IMU → MIDI pipeline. Returns immediately if the next sample
@@ -148,9 +227,27 @@ void pollIMUAndEmitMIDI() {
 
   IMUProcessor::MIDIOutput out = imuProcessor.convertIMUSampleToMIDIOutput(s, dt);
 
-  // Only emit when something actually changed and there's a host listening;
-  // otherwise we'd flood the connection with duplicate CCs.
-  if (!out.changed || !isMidiConnected) {
+  if (!isMidiConnected) {
+    setLEDOff();
+    return;
+  }
+
+  // Each forward flick toggles the held note: first flick fires note-on,
+  // next flick fires the matching note-off. Gesture detection is in
+  // IMUProcessor; the on/off bookkeeping lives here.
+  if (out.gesture == IMUProcessor::Gesture::Flick) {
+    flickNoteOn = !flickNoteOn;
+    if (flickNoteOn) {
+      MIDI.sendNoteOn(FLICK_NOTE, FLICK_VELOCITY, MIDI_CHANNEL);
+    } else {
+      MIDI.sendNoteOff(FLICK_NOTE, 0, MIDI_CHANNEL);
+    }
+    logGesture(s, flickNoteOn);
+  }
+
+  // Only emit CCs when something actually changed; otherwise we'd flood the
+  // connection with duplicate messages.
+  if (!out.changed) {
     setLEDOff();
     return;
   }
@@ -158,6 +255,7 @@ void pollIMUAndEmitMIDI() {
   MIDI.sendControlChange(CC_X, out.ccX, MIDI_CHANNEL);
   MIDI.sendControlChange(CC_Y, out.ccY, MIDI_CHANNEL);
   MIDI.sendControlChange(CC_Z, out.ccZ, MIDI_CHANNEL);
+  //logCCFrame(s, out);
   setLEDOn();
 }
 

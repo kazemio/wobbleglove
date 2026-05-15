@@ -104,3 +104,7 @@ Once flashed, the board advertises over BLE as **"WobbleGlove"**. Pair it with a
 | Z    | 76 | twist / rotation | Aftertouch / Channel Pressure |
 
 CCs 71 / 74 / 76 are the standard MPE-style "three dimensions of expression" — most synths and DAWs already map them to those roles by default.
+
+### Flick gesture
+
+Each downward smack of the glove toggles a note (note 60, channel 1): the first smack fires **note-on**, the next smack fires **note-off**, and so on. While the note is held, rotation keeps driving the three CCs on the same channel, so you can modulate the sustained note with tilt and yaw. The detector uses the high-pass residual between raw and smoothed Z-axis accel (palm-out direction), so only sharp impulses past `flickThreshold` (~1.5 g) count — tilt-axis CC modulation can't cross-trigger it because it lives on a separate axis. After each fire the detector stays disarmed until the residual stays inside `flickRearmThreshold` (±0.2 g) for at least `flickRearmSeconds` (0.3 s), which rejects the secondary spike a hand produces during the impact bounce. All knobs are in `IMUProcessor::Config`.
