@@ -7,30 +7,39 @@
 // over BLE under the name "WobbleGlove".
 BLEMIDI_CREATE_INSTANCE("WobbleGlove", MIDI)
 
+// Single global instance: holds the calibration biases, smoothing
+// filters, yaw integrator, and gesture-detector state across loop
+// iterations. Default-constructed with stock Config (50 Hz tuning).
 IMUProcessor imuProcessor;
 
 // Written from BLE callbacks (which may run on a separate context on mbed)
 // and read from loop(), so it must be marked volatile.
 volatile bool isMidiConnected = false;
 
+// USB serial debug rate. 115200 is the standard "fast" Arduino baud:
+// supported by every serial monitor, and fast enough that the per-frame
+// log lines at 50 Hz never become the loop's bottleneck.
 constexpr unsigned long SERIAL_BAUD = 115200;
 
 // Channel 1 with CCs that map cleanly onto common synth/DAW parameters.
-constexpr uint8_t MIDI_CHANNEL = 1;
-constexpr uint8_t CC_X = 71;  // side-to-side
-constexpr uint8_t CC_Y = 74;  // forward/back
-constexpr uint8_t CC_Z = 76;  // twist/rotation
-
 // Fixed pitch and velocity for the flick-triggered note. Only one note is
 // ever active at a time (gated by IMUProcessor's IDLE/NOTE_ON state), so a
 // single note number is sufficient.
-constexpr uint8_t FLICK_NOTE = 60;        // middle C
-constexpr uint8_t FLICK_VELOCITY = 100;
+constexpr uint8_t MIDI_CHANNEL   = 1;
+constexpr uint8_t MIDI_CC_X      = 71;  // side-to-side
+constexpr uint8_t MIDI_CC_Y      = 74;  // forward/back
+constexpr uint8_t MIDI_CC_Z      = 76;  // twist/rotation
+constexpr uint8_t MIDI_BASE_NOTE = 60;  // starting pitch (middle C); twists shift from here
+constexpr uint8_t MIDI_VELOCITY  = 100;
 
-constexpr int CALIBRATION_SAMPLES = 200;
-constexpr unsigned long IMU_INTERVAL_MS = 20;        // 50 Hz
-constexpr unsigned long ERROR_BLINK_MS = 100;
-constexpr unsigned long CALIBRATION_TICK_MS = 5;
+// All unsigned long to match the Arduino API surface: millis() returns
+// unsigned long and delay() takes unsigned long, so the *_MS values flow
+// straight into those calls without promotion. NUM_CALIBRATION_SAMPLES would
+// fit in any integer type but is unified to keep the group one type.
+constexpr unsigned long NUM_CALIBRATION_SAMPLES      = 200;
+constexpr unsigned long INTERVAL_IMU_READ_MS         = 20;   // 50 Hz
+constexpr unsigned long INTERVAL_ERROR_BLINK_MS      = 100;  // 5 Hz blink
+constexpr unsigned long INTERVAL_CALIBRATION_TICK_MS = 5;    // 200 Hz
 
 // State for the millis()-based loop pacing. `haveFirstSample` lets the
 // first real dt come from the elapsed window rather than the nominal 20ms.
@@ -42,10 +51,15 @@ bool haveFirstSample = false;
 // IMUProcessor stays free of MIDI semantics.
 bool flickNoteOn = false;
 
-// Drives the built-in LED on.
-void setLEDOn() { digitalWrite(LED_BUILTIN, HIGH); }
+// Current pitch we're emitting. Starts at MIDI_BASE_NOTE and shifts by
+// ±1 semitone on each Twist gesture, clamped to the valid MIDI range.
+// Tracking the *currently-playing* pitch (not just the next one) is what
+// lets a held note live-shift: on twist we noteOff(currentNote) then
+// noteOn(newNote), then assign newNote.
+uint8_t currentNote = MIDI_BASE_NOTE;
 
-// Drives the built-in LED off.
+// Drive the built-in LED on/off.
+void setLEDOn() { digitalWrite(LED_BUILTIN, HIGH); }
 void setLEDOff() { digitalWrite(LED_BUILTIN, LOW); }
 
 // Starts the USB serial console at SERIAL_BAUD for debug prints.
@@ -75,12 +89,12 @@ void setupLED() {
 //
 // The rest of the firmware expects a logical frame matching the README
 // labels:
-//   s.ax > 0  when tilted right (thumb-down)       → drives CC_X (pitch bend)
-//   s.ay > 0  when tilted forward (fingers-down)   → drives CC_Y (timbre)
+//   s.ax > 0  when tilted right (thumb-down)       → drives MIDI_CC_X (pitch bend)
+//   s.ay > 0  when tilted forward (fingers-down)   → drives MIDI_CC_Y (timbre)
 //   s.az      passes through; reads ~-1g at rest;  flick detection watches
 //                                                  this axis for a downward
 //                                                  smack impulse (palm-out)
-//   s.gz > 0  yawing clockwise from above          → drives CC_Z (pressure)
+//   s.gz > 0  yawing clockwise from above          → drives MIDI_CC_Z (pressure)
 //
 // Thumb-down makes raw ay = +1g and fingers-down makes raw ax = +1g, so
 // the raw→logical conversion is just an ax↔ay swap with no sign flips.
@@ -111,15 +125,15 @@ void pumpBLEMIDI() {
   MIDI.read();
 }
 
-// Collects CALIBRATION_SAMPLES samples with the glove (presumably) at
+// Collects NUM_CALIBRATION_SAMPLES samples with the glove (presumably) at
 // rest and hands them to the imuProcessor to compute the at-rest bias.
 // Blocks for ~1 second; nothing else needs to run yet, but we still pump
 // MIDI inside the loop so an in-flight pairing attempt isn't dropped.
 void calibrateIMU() {
   Serial.println("Calibrating IMU...");
-  for (int i = 0; i < CALIBRATION_SAMPLES; i++) {
+  for (unsigned long i = 0; i < NUM_CALIBRATION_SAMPLES; i++) {
     pumpBLEMIDI();
-    delay(CALIBRATION_TICK_MS);
+    delay(INTERVAL_CALIBRATION_TICK_MS);
     IMUProcessor::IMUSample s;
     if (readSample(s)) {
       imuProcessor.addCalibrationSample(s);
@@ -137,9 +151,9 @@ void setupIMU() {
     Serial.println("IMU init failed!");
     while (1) {
       setLEDOn();
-      delay(ERROR_BLINK_MS);
+      delay(INTERVAL_ERROR_BLINK_MS);
       setLEDOff();
-      delay(ERROR_BLINK_MS);
+      delay(INTERVAL_ERROR_BLINK_MS);
     }
   }
   calibrateIMU();
@@ -182,19 +196,33 @@ void logCCFrame(const IMUProcessor::IMUSample& s, const IMUProcessor::MIDIOutput
 }
 
 // Serial debug: one line per discrete flick event, showing which way the
-// toggle just flipped and the az reading at the moment of firing.
+// toggle just flipped and the gy reading (the signal the flick detector
+// actually watches) at the moment of firing.
 void logGesture(const IMUProcessor::IMUSample& s, bool nowOn) {
   if (nowOn) {
     Serial.print(F("NOTE ON  "));
-    Serial.print(FLICK_NOTE);
+    Serial.print(currentNote);
     Serial.print(F(" vel="));
-    Serial.print(FLICK_VELOCITY);
+    Serial.print(MIDI_VELOCITY);
   } else {
     Serial.print(F("NOTE OFF "));
-    Serial.print(FLICK_NOTE);
+    Serial.print(currentNote);
   }
-  Serial.print(F("  (az="));
-  Serial.print(s.az, 3);
+  Serial.print(F("  (gy="));
+  Serial.print(s.gy, 1);
+  Serial.println(F(")"));
+}
+
+// Serial debug: one line per twist event, showing direction, the new
+// pitch, and the pronation rate (the projected wrist-roll signal the
+// detector actually thresholded). Sign of pronationRate decides
+// TwistUp vs TwistDown inside IMUProcessor.
+void logTwist(int delta, float pronationRate) {
+  Serial.print(delta > 0 ? F("TWIST UP   ") : F("TWIST DOWN "));
+  Serial.print(F("note="));
+  Serial.print(currentNote);
+  Serial.print(F("  (pron="));
+  Serial.print(pronationRate, 1);
   Serial.println(F(")"));
 }
 
@@ -208,14 +236,14 @@ void pollIMUAndEmitMIDI() {
   // rollover-safe across the ~50-day millis() wraparound. We deliberately
   // don't touch the LED on this return — it's "not yet time to evaluate,"
   // not "no data to send," and would thrash digitalWrite at loop speed.
-  if (now - lastIMURead < IMU_INTERVAL_MS) {
+  if (now - lastIMURead < INTERVAL_IMU_READ_MS) {
     return;
   }
 
   // Use actual elapsed time for dt; on the very first frame there's no
   // previous timestamp to subtract from, so fall back to the nominal.
   float dt = haveFirstSample ? (now - lastIMURead) / 1000.0f
-                             : IMU_INTERVAL_MS / 1000.0f;
+                             : INTERVAL_IMU_READ_MS / 1000.0f;
   lastIMURead = now;
   haveFirstSample = true;
 
@@ -233,18 +261,32 @@ void pollIMUAndEmitMIDI() {
   }
 
   // Each forward flick toggles the held note: first flick fires note-on,
-  // next flick fires the matching note-off. Gesture detection is in
-  // IMUProcessor; the on/off bookkeeping lives here.
+  // next flick fires the matching note-off. A twist shifts the pitch by
+  // ±1 semitone; if a note is currently held, we noteOff the old pitch
+  // and noteOn the new one so the sustain transposes live. Gesture
+  // detection lives in IMUProcessor; the MIDI bookkeeping lives here.
   if (out.gesture == IMUProcessor::Gesture::Flick) {
     flickNoteOn = !flickNoteOn;
     if (flickNoteOn) {
-      MIDI.sendNoteOn(FLICK_NOTE, FLICK_VELOCITY, MIDI_CHANNEL);
+      MIDI.sendNoteOn(currentNote, MIDI_VELOCITY, MIDI_CHANNEL);
     } else {
-      MIDI.sendNoteOff(FLICK_NOTE, 0, MIDI_CHANNEL);
+      MIDI.sendNoteOff(currentNote, 0, MIDI_CHANNEL);
     }
     logGesture(s, flickNoteOn);
+  } else if (out.gesture == IMUProcessor::Gesture::TwistUp ||
+             out.gesture == IMUProcessor::Gesture::TwistDown) {
+    int delta = (out.gesture == IMUProcessor::Gesture::TwistUp) ? 1 : -1;
+    uint8_t newNote = (uint8_t)constrain((int)currentNote + delta, 0, 127);
+    if (newNote != currentNote) {
+      if (flickNoteOn) {
+        MIDI.sendNoteOff(currentNote, 0, MIDI_CHANNEL);
+        MIDI.sendNoteOn(newNote, MIDI_VELOCITY, MIDI_CHANNEL);
+      }
+      currentNote = newNote;
+      logTwist(delta, out.pronationRate);
+    }
   }
-
+  
   // Only emit CCs when something actually changed; otherwise we'd flood the
   // connection with duplicate messages.
   if (!out.changed) {
@@ -252,9 +294,9 @@ void pollIMUAndEmitMIDI() {
     return;
   }
 
-  MIDI.sendControlChange(CC_X, out.ccX, MIDI_CHANNEL);
-  MIDI.sendControlChange(CC_Y, out.ccY, MIDI_CHANNEL);
-  MIDI.sendControlChange(CC_Z, out.ccZ, MIDI_CHANNEL);
+  MIDI.sendControlChange(MIDI_CC_X, out.ccX, MIDI_CHANNEL);
+  MIDI.sendControlChange(MIDI_CC_Y, out.ccY, MIDI_CHANNEL);
+  MIDI.sendControlChange(MIDI_CC_Z, out.ccZ, MIDI_CHANNEL);
   //logCCFrame(s, out);
   setLEDOn();
 }
